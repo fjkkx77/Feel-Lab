@@ -15,7 +15,10 @@ http.createServer((q, s) => {
     const cmd = JSON.parse(b || '[]'); let result = null;
     if (cmd[0] === 'GET') result = store.has(cmd[1]) ? store.get(cmd[1]) : null;
     else if (cmd[0] === 'SET') { store.set(cmd[1], cmd[2]); result = 'OK'; }
-    else if (cmd[0] === 'EVAL') {
+    else if (cmd[0] === 'EVAL' && cmd.length === 6) {
+        const str = store.get(cmd[3]) || null, cur = JSON.parse(str);
+        result = cur && String(cur.version) === cmd[4] && String(cur.updatedAt) === cmd[5] ? 'same' : str;
+      } else if (cmd[0] === 'EVAL') {
       const key = cmd[3], base = Number(cmd[4]), next = cmd[5];
       const cur = store.has(key) ? store.get(key) : null;
       let v = 0;

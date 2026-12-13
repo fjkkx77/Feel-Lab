@@ -1,4 +1,4 @@
-/* 多设备同步 · 调度层（sync-client.js）  v1.1.1
+/* 多设备同步 · 调度层（sync-client.js）  v1.3.0
    ─────────────────────────────────────────────────────────────
    什么时候同步、和服务端怎么说话、同步码存哪、状态是什么——都在这一层。
    合并算法不在这儿，在 sync-core.js（这一层只调用它的 syncOnce）。界面不在这儿，在 sync-panel.js。
@@ -20,7 +20,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = '1.1.1';
+  const VERSION = '1.3.0';
   const CODE_RE = /^[A-Za-z0-9\-_]{8,64}$/;
 
   /* 同步码默认存在自己的 localStorage 键里（和出处一样：{on, code, at}）。
@@ -35,12 +35,18 @@
   }
 
   class Unsupported extends Error {}
+  /** 被 refresh() 叫停的那一轮：不算失败，接着跑下一轮（v1.2.0） */
+  class Kicked extends Error {}
 
   /** 字符串按 UTF-8 编码有多少字节（keepalive 的 64KB 限制按字节算） */
   function utf8Bytes(s) {
     if (root.TextEncoder) return new root.TextEncoder().encode(s).length;
     return unescape(encodeURIComponent(s)).length;
   }
+
+  /* 路上还没落地的 keepalive 上传一共多少字节：浏览器给**整个页面**的 keepalive 总额度约 64KB，超了新的直接被拒。
+     keepalive 的掐不断，叫停 / 超时后它还在路上占着额度。整页共用一个计数——一页里可能有几个同步实例（不同分区）（v1.2.0 第二轮，审查指出） */
+  let kaBytes = 0;
 
   function create(opts) {
     const o = Object.assign({
@@ -54,6 +60,10 @@
       /* 上传用的 Content-Type。接口跟页面**不同源**时传 'text/plain;charset=UTF-8'：那样是「简单请求」，浏览器不先发预检，
          页面关掉时的 keepalive 上传也不会卡在预检上（服务端照样按 JSON 解析）。同源用默认值就行。v1.1.0 加 */
       postType: 'application/json',
+      /* 每个请求最多等多久（毫秒，正文也要在这时间里读完）。v1.2.0 加：以前不限时，网络卡住时一个请求能一直挂着，
+         busy 一直是 true，后面的同步全排在它后面，状态永远「同步中…」（2026-10-19 日程卡片用户截图）。
+         10 秒是估的（正常一次同步不到 1 秒，Vercel 冷启动几秒），没在手机网络上量过；上传按数据量每 4KB 多给 1 秒 */
+      timeout: 10000,
       fetch: (u, i) => root.fetch(u, i)   // 测试时注入假服务端
     }, opts || {});
     if (typeof o.getLocal !== 'function' || typeof o.setLocal !== 'function') throw new Error('SyncClient 需要 getLocal / setLocal');
@@ -63,9 +73,13 @@
     /* state：off | syncing | ok | error | offline | unsupported */
     const st = { state: 'off', error: '', at: +prefs.get('at') || 0, version: 0, configured: null };
     const subs = [];
-    let busy = false, again = false, timer = 0, running = null, started = false;
+    let busy = false, again = false, timer = 0, running = null, started = false, generation = 0;
     /* 有没有还没传上去的本机改动——页面被切走时只在有的时候才冲，免得每次锁屏都白发一趟 */
     let pending = false;
+    /* 这一轮同步的上传发出去了没有（还在「读云端」那段时是 false）——flush() 看它决定要不要自己冲（v1.2.0 第二轮） */
+    let pushStarted = false;
+    /* 这一轮开始时本机有没有没传的改动：没有的话，读云端时切走也不用冲（iPhone 刚解锁又锁屏会白传一整份，审查指出） */
+    let roundHadChanges = false;
 
     const code = () => String(prefs.get('code') || '');
     const active = () => !!(prefs.get('on') && code());
@@ -78,13 +92,62 @@
 
     async function readJSON(r) { try { return await r.json(); } catch (e) { return null; } }
 
+    /* 发一个请求、连正文一起读完，限时（v1.2.0）。返回 { status, j }。
+       超时 / 被叫停都是「不再等它」：普通请求顺手掐断；keepalive 的（上传）不掐，让它在后台发完——页面关了它也得发到。
+       晚了 3 秒以上才到点、而且这会儿页面看得见＝页面在后台被冻过（iOS 锁屏 / 切走又回来）：冻住的那段不算，重新计时，
+       回到前台时 refresh() 会叫停重来。页面还在后台时不重新计时：电脑上后台标签页的计时器被放慢到约 1 分钟一次，
+       每次都「晚到」，一直重新计时的话挂住的请求永远不会超时（审查指出） */
+    const live = new Set();          // 还在路上的请求的「叫停」函数（keepalive 的也在：叫停＝不再等，只是不掐断）
+    function call(url, init, ms, settled) {   // settled：请求真正落地（不管成败）时调，叫停 / 超时不算
+      init = Object.assign({}, init);
+      const ac = (typeof root.AbortController === 'function' && !init.keepalive) ? new root.AbortController() : null;
+      if (ac) init.signal = ac.signal;
+      const limit = ms || o.timeout;
+      let timer = 0, t0 = Date.now(), giveUp = null;
+      const stop = new Promise((_, rej) => { giveUp = err => { if (ac) ac.abort(); rej(err); }; });
+      const fire = () => {
+        if (Date.now() - t0 > limit + 3000 && !(root.document && root.document.hidden)) { t0 = Date.now(); timer = setTimeout(fire, limit); return; }
+        giveUp(new Error('网络太慢，稍后自动重试'));
+      };
+      timer = setTimeout(fire, limit);
+      const kick = () => giveUp(new Kicked('重新同步'));
+      live.add(kick);
+      const work = (async () => { const r = await o.fetch(url, init); return { status: r.status, j: await readJSON(r) }; })();
+      work.catch(() => {});          // 掐断后它会再报一次 AbortError，没人等了
+      if (settled) work.then(settled, settled);
+      const done = () => { clearTimeout(timer); live.delete(kick); };
+      /* giveUp 里先掐断、再同步地 rej：stop 一定比因掐断而失败的 work 先落定，race 认的是「网络太慢 / 重新同步」这个错 */
+      return Promise.race([stop, work]).then(v => { done(); return v; }, e => { done(); throw e; });
+    }
+
+    // 只复用同一实例、同一同步码和分区的完整云端快照。不能引用会被本机原地修改的对象。
+    let snapshot = null;
+    function validVersion(j) { return Number.isSafeInteger(j.version) && j.version >= 0; }
+    function readList(j) {
+      if (!validVersion(j) || !j.doc || !Array.isArray(j.doc[o.field])) throw new Error('云端数据不完整，已暂停本次同步');
+      return j.doc[o.field];
+    }
     async function pull() {
-      const r = await o.fetch(o.api + '?code=' + encodeURIComponent(code()) + spaceQ() + '&_=' + Date.now(), { cache: 'no-store' });
-      if (r.status === 404) throw new Unsupported('当前地址不支持同步');   // 比如直接打开的静态页，没有 /api
-      const j = await readJSON(r);
-      if (r.status !== 200 || !j || !j.ok) throw new Error((j && j.error) || ('读取失败 ' + r.status));
+      const id = code(), epoch = generation;
+      const prev = snapshot && snapshot.id === id ? snapshot : null;
+      const hint = prev ? '&known=' + prev.version + '-' + prev.updatedAt : '';
+      const { status, j } = await call(o.api + '?code=' + encodeURIComponent(id) + spaceQ() + hint + '&_=' + Date.now(), { cache: 'no-store' });
+      if (epoch !== generation || id !== code()) throw new Kicked('配对已更换');
+      if (status === 404) throw new Unsupported('当前地址不支持同步');
+      if (status !== 200 || !j || j.ok !== true) throw new Error((j && j.error) || ('读取失败 ' + status));
       checkSpace(j);
-      return { version: j.version, items: (j.doc && j.doc[o.field]) || [] };
+      if (j.unchanged === true) {
+        if (!prev || j.version !== prev.version || j.updatedAt !== prev.updatedAt || j.doc || j.empty) {
+          snapshot = null;
+          throw new Error('版本核对失败，将重新读取');
+        }
+        // 仍交给原合并算法处理离线改动、墓碑和失败重试。
+        return { version: prev.version, items: JSON.parse(prev.text) };
+      }
+      const items = readList(j);
+      snapshot = !j.noReuse && j.version > 0 && Number.isSafeInteger(j.updatedAt) && j.updatedAt > 0
+        ? { id, version: j.version, updatedAt: j.updatedAt, text: JSON.stringify(items) } : null;
+      return { version: j.version, items };
     }
 
     async function push(items, base) {
@@ -94,14 +157,22 @@
       const body = JSON.stringify(payload);
       /* keepalive 让请求在页面被关掉之后也能发完（浏览器限制 64KB，超了就走普通请求）。
          ⚠️ 限制按**字节**算：中文一个字 UTF-8 是 3 个字节，按 body.length（字符数）算的话 3 万字就有 8 万多字节，
-            浏览器直接拒掉这次请求、每次上传都失败（v1.1.1 修，刷题合集 /code-review 指出） */
+            浏览器直接拒掉这次请求、每次上传都失败（v1.1.1 修，刷题合集 /code-review 指出）
+         ⚠️ 平时的上传也要带（v1.2.0 第一版只给冲刷带，审查指出是错的）：一轮同步开始时 pending 就清掉了，
+            同步途中关页面，flush() 看到 busy / 没有 pending 就不发，不带 keepalive 的上传被浏览器取消，改动就丢到下次打开才传。
+            代价：keepalive 的掐不断，超时 / refresh() 只是不再等它，它在后台落地后，重来的那轮可能多撞一次 409、多合并一次
+         ⚠️ 64KB 是这个页面**所有还在路上的** keepalive 加起来的额度：叫停 / 超时没掐断的那个还占着，重来的这次再带 keepalive
+            就超了、被浏览器直接拒（报「同步失败」，离开页面的冲刷也发不出）。所以算上路上的，超了这次就走普通请求（v1.2.0 第二轮） */
       const init = { method: 'POST', headers: { 'Content-Type': o.postType }, body };
-      if (utf8Bytes(body) < 60000) init.keepalive = true;
-      const r = await o.fetch(o.api, init);
-      const j = await readJSON(r);
+      const bytes = utf8Bytes(body);
+      if (kaBytes + bytes < 60000) { init.keepalive = true; kaBytes += bytes; }
+      const { status, j } = await call(o.api, init, o.timeout + Math.ceil(bytes / 4096) * 1000,
+        init.keepalive ? () => { kaBytes -= bytes; } : null);
       if (j) checkSpace(j);
-      if (r.status === 409 && j) return { conflict: true, version: j.version, items: (j.doc && j.doc[o.field]) || [] };
-      if (r.status !== 200 || !j || !j.ok) throw new Error((j && j.error) || ('上传失败 ' + r.status));
+      if (status === 409 && j) return { conflict: true, version: j.version, items: readList(j) };
+      if (status !== 200 || !j || !j.ok) throw new Error((j && j.error) || ('上传失败 ' + status));
+      if (!validVersion(j) || j.version !== base + 1) throw new Error('云端未确认上传版本');
+      // 服务端可能会整理写入内容，首次回读仍以云端为准。
       return { version: j.version };
     }
 
@@ -117,20 +188,44 @@
         try {
           do {
             again = false;
+            roundHadChanges = pending;
             pending = false;          // 这一轮会把此刻本机的全部改动带上去；这期间再改的会把它重新置上
-            const res = await Core.syncOnce({ dropDemo: o.dropDemo, getLocal: o.getLocal, setLocal: o.setLocal, pull, push });
-            st.version = res.version;
+            pushStarted = false;
+            try {
+              const epoch = generation;
+              const check = () => { if (!active() || epoch !== generation) throw new Kicked('同步已停止'); };
+              const res = await Core.syncOnce({ dropDemo: o.dropDemo, getLocal: o.getLocal,
+                setLocal: items => { check(); o.setLocal(items); },
+                pull: async () => { const value = await pull(); check(); return value; },
+                push: (items, base) => { check(); pushStarted = true; return push(items, base); } });
+              check();
+              st.version = res.version;
+            } catch (e) {
+              if (!(e instanceof Kicked)) throw e;
+              // 被 refresh() 叫停：这一轮作废（可能没传完），马上重来、不报错——同步已经被关掉的话就不重来（审查指出）
+              again = active(); if (again) pending = true;
+            }
           } while (again);
           if (!active()) { setState('off'); return; }   // 同步半路被关掉了，别再显示「已同步」
           st.at = Date.now(); prefs.set('at', st.at);
           setState('ok');
         } catch (e) {
+          if (!active()) { setState('off'); return; }
           pending = true;             // 没传上去，下次切走时还要冲
           if (e instanceof Unsupported) setState('unsupported', e.message);
           else setState('error', String(e && e.message || e));
         } finally { busy = false; }
       })();
       return running;
+    }
+
+    /** 马上同步一次，不排在挂着的那趟后面（v1.2.0）：正在同步的话，把路上的请求叫停、这一趟作废重来。
+        用在「回到前台」和「下拉刷新」：网络刚恢复时，上一趟可能还挂在早就不通的连接上，排在它后面要白等它超时
+        （日程卡片测试里量到 7.4 秒）。叫停一半的上传不会写坏数据：服务端写入要核对版本号，最坏多合并一次。
+        返回这一趟（含重来那轮）的 Promise */
+    function refresh() {
+      if (busy) { again = true; live.forEach(k => k()); return running; }
+      return syncNow();
     }
 
     /** 本机数据改了就调这个：防抖后同步 */
@@ -146,20 +241,29 @@
        ⚠️ 不能走完整的「先读再写」：页面一关，读还没回来整条链就断了，上传根本发不出（配方 §6.5，日程卡片实测：
           改完立刻关，云端还是旧的）。所以直接拿上次同步到的版本号上传（keepalive）：
           没人写过 → 成功；有人写过 → 服务端回 409、什么都不改，下次打开再正常合并。v1.0.1 改 */
+    const localForPush = () => (o.getLocal() || []).filter(e => !(o.dropDemo && e && e.demo));
     function flush() {
-      if (!active() || !pending) return;
+      if (!active()) return;
+      /* 正在同步、但这一轮还在「读云端」、上传还没发：页面要是就此关掉，读的那趟被掐、上传根本发不出去，
+         改动拖到下次打开才传（这一轮开始时 pending 已经清掉了，下面那条也拦不住）。所以照常冲一次：
+         跟平时冲刷一样拿上次同步到的版本号直接上传，结果不管——页面没关的话，这一轮接着跑，最坏撞一次 409、多合并一次
+         （v1.2.0 第二轮，审查指出；旧版本来就有这个空当） */
+      if (busy && !pushStarted && roundHadChanges) { pushStarted = true; push(localForPush(), st.version).catch(() => {}); }
+      if (!pending) return;
       clearTimeout(timer);
       if (busy) { again = true; return; }   // 正在同步：那一趟会顺带把这次的改动带上
       /* 冲刷这一趟也算「正在同步」：不然页面切走又马上切回来时，syncNow 会跟它并发，
          晚回来的冲刷结果把版本号改回旧的、半路就显示「已同步」（v1.1.1 修） */
-      busy = true; pending = false;
-      running = push((o.getLocal() || []).filter(e => !(o.dropDemo && e && e.demo)), st.version).then(res => {
+      busy = true; pending = false; pushStarted = true;   // 这一趟本身就是上传：再切走一次别重复冲
+      const epoch = generation;
+      running = push(localForPush(), st.version).then(res => {
+        if (epoch !== generation) return;
         if (res && res.conflict) { pending = true; return; }
         st.version = res.version; st.at = Date.now(); prefs.set('at', st.at);
         if (active() && !again) setState('ok');
-      }).catch(() => { pending = true; }).then(() => {
+      }).catch(() => { if (epoch === generation) pending = true; }).then(() => {
         busy = false;
-        if (again) { again = false; syncNow(); }   // 冲刷期间又叫过同步（比如切回来了）：接着跑一趟完整的
+        if (again) { again = false; return syncNow(); }   // 调用方必须等待后续完整同步，不能提前结束刷新
       });
     }
 
@@ -167,6 +271,8 @@
     function enable(c) {
       c = String(c || '').trim();
       if (!CODE_RE.test(c)) return '同步码要 8~64 位，只能用字母、数字、- 和 _';
+      generation++; snapshot = null;
+      live.forEach(k => k());
       if (c !== code()) { st.at = 0; prefs.set('at', 0); }
       prefs.set('code', c); prefs.set('on', true);
       st.version = 0;
@@ -176,16 +282,17 @@
     /** 关闭同步：本机数据和同步码都留着，只是不再互通 */
     function disable() {
       prefs.set('on', false);
+      generation++; snapshot = null; again = false;
       clearTimeout(timer); pending = false;
+      live.forEach(k => k());
       setState('off');
     }
 
     /** 不带同步码 GET 一次：探测这个部署有没有配好存储 */
     async function probe() {
       try {
-        const r = await o.fetch(o.api + '?_=' + Date.now(), { cache: 'no-store' });
-        const j = await r.json();
-        st.configured = !!(j && j.ok && j.configured);
+        const { status, j } = await call(o.api + '?_=' + Date.now(), { cache: 'no-store' });
+        st.configured = !!(status === 200 && j && j.ok && j.configured);
       } catch (e) { st.configured = false; }
       emit();
       return st.configured;
@@ -195,18 +302,18 @@
     function start() {
       if (started) return; started = true;
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden') flush(); else syncNow();
+        if (document.visibilityState === 'hidden') flush(); else refresh();   // 回来了：锁屏前那趟多半早断了，叫停重来
       });
       root.addEventListener('pagehide', flush);
-      root.addEventListener('focus', () => syncNow());
-      root.addEventListener('online', () => syncNow());
+      root.addEventListener('focus', () => { if (!busy || pending) syncNow(); });
+      root.addEventListener('online', () => refresh());
       root.addEventListener('offline', () => { if (active()) setState('offline'); });
       setInterval(() => { if (document.visibilityState === 'visible') syncNow(); }, o.interval);
       if (active()) { setState('syncing'); syncNow(); }
     }
 
     return {
-      start, syncNow, schedule, flush, enable, disable, probe, active,
+      start, syncNow, refresh, schedule, flush, enable, disable, probe, active,
       get code() { return code(); },
       status: st,                         // 同一个对象，一直是最新的（state / error / at / version / configured）
       onState: f => { subs.push(f); },
